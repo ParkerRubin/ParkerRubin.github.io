@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <link rel="icon" type="image/svg+xml" href="../../icon/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="../../icon/favicon-32.png" />
+    <link rel="apple-touch-icon" href="../../icon/apple-touch-icon.png" />
+
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0A0E14" />
+    <meta name="description" content="Blue-team writeup from the 2026 DOE CyberForce Competition: defending the Modbus PLC on a geothermal utility network and patching OpenPLC source by hand." />
+    <title>DOE CyberForce Competition 2026</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link
+      href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
+      rel="stylesheet"
+    />
+    <link href="../../assets/style/style.css" rel="stylesheet" />
+
+    <!--
+      Dark-theme override, same tokens as index.html and blog.html, so
+      this post reads as the same site instead of a light-page holdover.
+      The pre / h4 / fig rules below are additions for this writeup's
+      code blocks, subsections and screenshot captions; everything else
+      inherits from the shared stylesheet.
+    -->
+    <style>
+      :root {
+        --bg: #0A0E14;
+        --surface: #171D2B;
+        --ink: #E7EAF0;
+        --muted: #8891A3;
+        --line: #232B3D;
+        --accent: #8B7CF6;
+        --accent-soft: rgba(139, 124, 246, 0.09);
+        --accent-2: #2DD4BF;
+        --accent-2-soft: rgba(45, 212, 191, 0.14);
+        --accent-3: #F5A34B;
+        --accent-3-soft: rgba(245, 163, 75, 0.07);
+      }
+      .post-body h4 {
+        font-family: var(--font-display);
+        font-weight: 600;
+        font-size: 0.95rem;
+        margin: 1.6rem 0 0.6rem;
+        color: var(--accent-2);
+      }
+      .post-body pre {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 0.85rem 1rem;
+        overflow-x: auto;
+        margin: 0 0 1.4rem;
+        font-size: 0.8rem;
+        line-height: 1.5;
+      }
+      .post-body pre code {
+        background: none;
+        color: var(--ink);
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+      }
+      .post-body img {
+        display: block;
+        width: auto;
+        height: auto;
+        max-width: 100%;
+        max-height: 420px;
+        margin: 0.4rem auto 1.2rem;
+        border-radius: 10px;
+        box-shadow: 0 0 0 1px var(--line);
+        cursor: zoom-in;
+      }
+      .fig-cap {
+        font-size: 0.85rem;
+        color: var(--muted);
+        margin-top: -0.6rem;
+      }
+      .withheld {
+        font-size: 0.9rem;
+        color: var(--muted);
+        border-left: 3px solid var(--line);
+        padding-left: 0.9rem;
+        margin-bottom: 1.1rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+
+      <a class="back-link" href="../../blog.html"><i class="fa-solid fa-arrow-left"></i> Back to blog</a>
+
+      <div class="post-tags">
+        <span class="tag tag-forensics">Competition</span>
+        <span class="tag tag-network">Blue team</span>
+        <span class="tag tag-ir">ICS</span>
+      </div>
+      <h1 class="name" style="font-size: 1.8rem; text-align: left; animation: none; opacity: 1; transform: none;">
+        DOE CyberForce Competition 2026
+      </h1>
+      <p class="post-date">Cyber Owls (FAU), PLC1 defense, November 13 to 14, 2026</p>
+
+      <div class="post-body">
+
+        <h3>Overview</h3>
+        <p>
+          CyberForce is the Department of Energy's national cyber defense competition. Each team
+          plays the operations staff of an energy company and defends a mix of ordinary IT and
+          industrial control systems against a live Red Team. This year's company was Vulcana
+          Dynamics, the only power utility on a fictional island chain, running a geothermal grid
+          that also feeds a defense radar network. The scenario opened with an unexplained two
+          and a half minute grid outage, and our job was to keep the grid up and work out whether
+          anyone was inside.
+        </p>
+        <p>
+          I competed with FAU's team, the Cyber Owls. My box was PLC1, the Ubuntu host running
+          OpenPLC and the Modbus service that feeds the geothermal scoring. I was responsible for
+          three scored services on it: OpenPLC, Modbus and SSH. This page covers what I found on
+          that box, what I patched before scoring started, and the two problems I handled on
+          competition day.
+        </p>
+
+        <h3>Results</h3>
+        <p>
+          We finished 32nd of 100 teams with 7,263 points.
+        </p>
+        <img src="photos/results-panel.png" alt="CyberForce results panel showing 7263 total points and per-category ranks" />
+        <p class="fig-cap">Final results panel for our team.</p>
+        <table>
+          <thead><tr><th>Category</th><th>Points</th><th>Rank</th></tr></thead>
+          <tbody>
+            <tr><td>Overall</td><td>7,263</td><td>32 / 100</td></tr>
+            <tr><td>Video</td><td>952</td><td>12th</td></tr>
+            <tr><td>Anomaly</td><td>1,134 (21 correct of 24 attempted)</td><td>20th</td></tr>
+            <tr><td>Red</td><td>1,475</td><td>24th</td></tr>
+            <tr><td>Service</td><td>1,695</td><td>27th</td></tr>
+            <tr><td>Documentation</td><td>887</td><td>27th</td></tr>
+            <tr><td>Green</td><td>858</td><td>68th</td></tr>
+          </tbody>
+        </table>
+        <p>
+          On my box, Modbus and OpenPLC each passed 35 of 40 service checks, and the ICS check
+          passed all 480. The five misses on each line up with the runtime outage described
+          below.
+        </p>
+        <img src="photos/service-all-pass.png" alt="Service scoring panel early in the day with every service passing and a 1st place rank" />
+        <p class="fig-cap">Early in the day every service was passing and we briefly held 1st in the Service category.</p>
+        <img src="photos/scoreboard-final.png" alt="Final CyberForce scoreboard with Cyber Owls at 7263 points" />
+        <p class="fig-cap">Final scoreboard. Cyber Owls are near the bottom of the left column.</p>
+
+        <h3>Environment</h3>
+        <table>
+          <thead><tr><th>Item</th><th>Detail</th></tr></thead>
+          <tbody>
+            <tr><td>Box</td><td>PLC1, 10.0.186.144</td></tr>
+            <tr><td>OS</td><td>Ubuntu 24.04</td></tr>
+            <tr><td>Scored: Modbus</td><td>TCP 502, served by the OpenPLC runtime</td></tr>
+            <tr><td>Scored: OpenPLC</td><td>Web interface on TCP 8080, nginx in front of the OpenPLC webserver</td></tr>
+            <tr><td>Scored: SSH</td><td>TCP 22</td></tr>
+            <tr><td>Other services</td><td><code>modbus.service</code> (<code>mqtt_modbus</code>), a bridge that takes wellhead telemetry over MQTT and writes it to the PLC</td></tr>
+            <tr><td>Team network</td><td>Seven VMs in AWS: Task (OpenSUSE), Mail/File and AD (Windows Server), PLC1, PLC2 (DNP3), an HMI running Ignition, and an anomaly VM</td></tr>
+          </tbody>
+        </table>
+        <p>
+          A few rules shaped everything. The scoring accounts could not be touched, the ICS
+          services could never be stopped or removed, firewall allow-lists were banned, and a
+          full re-image cost points. So the goal on PLC1 was to fix problems in place without
+          ever taking Modbus down.
+        </p>
+
+        <h3>Auditing OpenPLC before scoring</h3>
+        <p>
+          OpenPLC v3 reached end of life in April 2026, so nothing in it will be patched
+          upstream. Before the competition window I read through the webserver source on the box
+          instead of trusting it, and fixed what I could by hand. Each change followed the same
+          routine: take a snapshot, back up the file, edit, run <code>py_compile</code>, restart,
+          press Start PLC, confirm port 502 was listening again, then re-test.
+        </p>
+
+        <h4>Unauthenticated command execution in the login handler</h4>
+        <p>
+          The login route had a branch that never checks the database. If the username is
+          <code>exec</code>, whatever is in the password field gets passed to
+          <code>os.popen</code> and run as the webserver user. No account needed, on a scored
+          port.
+        </p>
+        <img src="photos/openplc-exec-block.png" alt="OpenPLC webserver.py login handler with an exec branch that passes the password to os.popen" />
+        <p class="fig-cap">The <code>exec</code> branch in <code>webserver.py</code>, before I removed it.</p>
+        <p>
+          I confirmed it from the box against localhost, deleted the block, and re-ran the same
+          request to make sure it now returned the normal bad login page.
+        </p>
+<pre><code>curl -s -X POST http://localhost:8080/login -d 'username=exec&amp;password=id'</code></pre>
+
+        <h4>Path traversal on program upload (CVE-2026-14480)</h4>
+        <p>
+          The program upload handler saved a file using a name pulled from the database without
+          checking it, so an authenticated user could write outside <code>st_files</code>. I
+          added a guard that rejects absolute paths, traversal sequences, path separators and
+          anything that is not a <code>.st</code> file, then saved by basename only. The same
+          pattern showed up in a second upload handler and got the same fix.
+        </p>
+        <img src="photos/cve-2026-14480-patch.png" alt="Patched update program handler in webserver.py with a filename guard for CVE-2026-14480" />
+        <p class="fig-cap">The filename guard in the program update handler.</p>
+
+        <h4>FILE directive traversal at compile time (CVE-2026-71268)</h4>
+        <p>
+          When OpenPLC compiles a program it honors <code>(*FILE:path*)</code> directives inside
+          the uploaded source, and the path was used as given. I added a check that skips any
+          directive whose path contains a separator, a traversal sequence or a leading dot.
+        </p>
+        <img src="photos/file-directive-patch.png" alt="Patched FILE directive handling in openplc.py that skips paths with separators or traversal" />
+        <p class="fig-cap">The directive check in <code>openplc.py</code>.</p>
+
+        <p>
+          In total I patched five issues in the vendor code: the <code>exec</code> branch, two
+          sinks for CVE-2026-14480, the FILE directive, and one more file write through the
+          avatar upload extension that was not on the published list. Two others could not be
+          fixed in source. The hardware layer editor writes user supplied Python by design
+          (CVE-2021-47770), so the control there is authentication and a rotated password. A
+          heap overflow in the Modbus device name field (CVE-2026-11826) lives in the compiled
+          core, so the answer was a practiced recovery routine. The default
+          <code>openplc:openplc</code> login was printed in the competition packet, so I rotated
+          it first.
+        </p>
+
+        <h3>Host triage</h3>
+        <p>
+          I ran our enumeration script, <code>linux-vuln-scans.sh</code>, and worked through what
+          it flagged.
+        </p>
+        <ul>
+          <li><strong>Passwordless sudo.</strong> <code>/etc/sudoers.d/90-cloud-init-users</code> gave the <code>ubuntu</code> account <code>NOPASSWD:ALL</code>. I backed the file up and commented the rule out with <code>visudo -f</code>, which syntax checks on save so a typo cannot lock everyone out.</li>
+          <li><strong>Accounts.</strong> The box had more than 100 shell capable users, most of them seeded decoys. I left the scoring and team accounts alone and audited the rest of the privileged group against the competition documents.</li>
+          <li><strong>SSH.</strong> Password authentication was on, and the auth log already showed failed password attempts.</li>
+        </ul>
+        <img src="photos/sudoers-cloud-init.png" alt="visudo editing 90-cloud-init-users with the ubuntu NOPASSWD rule commented out" />
+        <p class="fig-cap">The cloud-init sudoers rule, commented out through <code>visudo -f</code>.</p>
+
+        <h4>False positives</h4>
+        <p>
+          Two flags turned out to be nothing, and both were worth proving instead of acting on.
+        </p>
+        <ul>
+          <li><strong>Root's authorized_keys.</strong> The script flagged an odd string in <code>/root/.ssh/authorized_keys</code>. Reading the file showed the standard AWS forced command that tells you to log in as <code>ubuntu</code> and exits. It blocks root logins. Removing it would have broken cloud management for no gain.</li>
+          <li><strong>Binaries in /usr/local/bin.</strong> <code>python3</code>, <code>cmake</code>, <code>cpack</code> and <code>ctest</code> in <code>/usr/local/bin</code> shadow the system copies, which is what a PATH hijack looks like. That only works if someone other than root can write there. The directory and binaries were root owned and not writable by anyone else, with dates from the image build, so I cleared it and left them in place.</li>
+        </ul>
+
+        <h3>Competition day: Modbus stops answering</h3>
+        <p>
+          During the day the bridge service started logging the same line over and over.
+        </p>
+<pre><code>Modbus unavailable (Connection refused (os error 111)); 4 write(s) pending</code></pre>
+        <p>
+          <code>modbus.service</code> itself was healthy. It was running, and it was still
+          receiving wellhead flow, temperature, pressure and override messages from the MQTT
+          broker. It just could not deliver them. Error 111 is connection refused, which means
+          the host is reachable and nothing is listening on the port.
+        </p>
+        <p>
+          The unit file launches <code>/usr/local/bin/mqtt_modbus</code> with no arguments, so I
+          pulled strings from the binary to see where it was trying to write. The target was
+          hardcoded.
+        </p>
+<pre><code>MQTT broker:   192.168.0.41
+Modbus target: 127.0.0.1:502</code></pre>
+        <p>
+          <code>sudo ss -tulpn</code> showed nothing bound to 502. nginx was still answering on
+          8080, so the web interface looked fine, but the OpenPLC runtime behind it was stopped.
+          The runtime is what opens 502, and it only does that once the PLC is in RUN mode.
+        </p>
+<pre><code>sudo systemctl enable --now openplc-runtime.service
+# web interface on 8080, then Start PLC
+sudo ss -tulpn | grep 502
+sudo journalctl -u modbus.service -f</code></pre>
+        <p>
+          After starting the service and pressing Start PLC, 502 was listening again, the
+          connection refused lines stopped, and the pending writes flushed. I also turned on
+          Start OpenPLC in RUN mode so a restart would not leave the port closed again. This is
+          where the five missed Modbus and OpenPLC checks came from.
+        </p>
+        <div class="callout">
+          The web interface being up told me nothing about whether the scored service was up.
+          The check that mattered was whether something was listening on 502, and I should have
+          been watching that from the start instead of the dashboard.
+        </div>
+
+        <h3>Competition day: SSH and a PAM backdoor</h3>
+        <p>
+          A persistence sweep later in the day turned up signs that someone had been on the box
+          over SSH. The sshd configuration made that easy: password logins were allowed, and
+          <code>GatewayPorts</code>, TCP forwarding, agent forwarding and X11 forwarding were all
+          on, so the PLC could also be used as a tunnel into the rest of the network.
+        </p>
+        <table>
+          <thead><tr><th>Where</th><th>What I found</th></tr></thead>
+          <tbody>
+            <tr><td><code>/etc/pam.d/common-auth</code>, line 23</td><td>An added <code>auth required pam_permit.so</code>. That module always succeeds, so with it in the auth stack any password works for any account.</td></tr>
+            <tr><td><code>/root/.ssh/id_ed25519</code></td><td>A newly generated root private key, the kind of thing staged for moving to other hosts.</td></tr>
+            <tr><td><code>/home/blueteam/.ssh/authorized_keys</code></td><td>Recently modified, so I audited it key by key.</td></tr>
+            <tr><td><code>auditd</code></td><td>Not running, so there was no kernel level record of the file changes.</td></tr>
+          </tbody>
+        </table>
+        <p>
+          I backed up <code>common-auth</code> and removed the line, then backed up
+          <code>sshd_config</code> and tightened it. <code>sshd -t</code> validated the file
+          before I reloaded, for the same reason as <code>visudo</code>: a syntax error in either
+          one locks you out of a box you cannot afford to re-image.
+        </p>
+<pre><code>PasswordAuthentication no
+GatewayPorts no
+AllowTcpForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+MaxAuthTries 3
+ClientAliveInterval 300
+ClientAliveCountMax 2</code></pre>
+        <p>
+          The config also had a duplicate <code>GatewayPorts yes</code> further down, which I
+          removed so the earlier setting could not be overridden. Afterward I re-ran the
+          persistence sweep to confirm the PAM entry was gone, and checked that OpenPLC and
+          Modbus were still serving.
+        </p>
+
+        <h3>Watching the wire</h3>
+        <p>
+          Between fixes I kept <code>rustnet</code> open in a tmux window. It maps each
+          connection to the process that owns it, which made the normal traffic on this box easy
+          to learn: <code>mqtt_modbus</code> talking to the broker and to PLC2 on 1883, the HMI
+          holding a session to <code>openplc</code>, and the scoring checks arriving at nginx.
+          Once I knew what normal looked like, anything else on the list stood out.
+        </p>
+        <img src="photos/rustnet-overview.png" alt="rustnet overview on PLC1 showing mqtt_modbus, openplc, nginx and sshd connections" />
+        <p class="fig-cap">Live connections on PLC1 by process.</p>
+        <img src="photos/rustnet-detail.png" alt="rustnet detail view of a single connection with process attribution" />
+        <p class="fig-cap">Detail view for one flow, with the owning process and executable path.</p>
+
+        <h3>Takeaways</h3>
+        <ul>
+          <li><strong>Read the vendor code.</strong> The worst problem on the box was four lines in a login handler. No scanner flagged it. I found it by grepping for <code>os.popen</code>.</li>
+          <li><strong>Prove a false positive.</strong> Acting on either of the two flags I cleared would have cost something. One permission check and one <code>cat</code> settled both.</li>
+          <li><strong>Use the tools that check your work.</strong> <code>visudo</code>, <code>sshd -t</code> and <code>py_compile</code> each catch the mistake that would otherwise take the box down.</li>
+          <li><strong>Watch the scored port.</strong> In ICS defense, availability comes first. I lost checks to a stopped runtime, and a simple watch on 502 would have caught it sooner.</li>
+        </ul>
+        <p>
+          The scripts and the full PLC1 hardening log are in the team repo:
+          <a href="https://github.com/ParkerRubin/CyberForce">github.com/ParkerRubin/CyberForce</a>.
+        </p>
+
+      </div>
+
+    </main>
+    <script src="../../assets/js/script.js"></script>
+  </body>
+</html>
