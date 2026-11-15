@@ -122,7 +122,7 @@
           I competed with FAU's team, the Cyber Owls. My box was PLC1, the Ubuntu host running
           OpenPLC and the Modbus service that feeds the geothermal scoring. I was responsible for
           three scored services on it: OpenPLC, Modbus and SSH. This page covers what I found on
-          that box, what I patched before scoring started, and the two problems I handled on
+          that box, what I patched and hardened before scoring started, and the two problems I handled on
           competition day.
         </p>
 
@@ -230,18 +230,47 @@
           it first.
         </p>
 
-        <h3>Host triage</h3>
+        <h3>Hardening the host</h3>
         <p>
-          I ran our enumeration script, <code>linux-vuln-scans.sh</code>, and worked through what
-          it flagged.
+          Alongside the OpenPLC work I ran our enumeration script,
+          <code>linux-vuln-scans.sh</code>, re-ran it after every change, and worked through
+          what it flagged. Most of this was done before scoring started.
         </p>
         <ul>
-          <li><strong>Passwordless sudo.</strong> <code>/etc/sudoers.d/90-cloud-init-users</code> gave the <code>ubuntu</code> account <code>NOPASSWD:ALL</code>. I backed the file up and commented the rule out with <code>visudo -f</code>, which syntax checks on save so a typo cannot lock everyone out.</li>
-          <li><strong>Accounts.</strong> The box had more than 100 shell capable users, most of them seeded decoys. I left the scoring and team accounts alone and audited the rest of the privileged group against the competition documents.</li>
-          <li><strong>SSH.</strong> Password authentication was on, and the auth log already showed failed password attempts.</li>
+          <li><strong>Passwordless root for everyone.</strong> The last line of <code>/etc/sudoers</code> was <code>ALL ALL=(ALL) NOPASSWD: ALL</code>. Sudoers uses the last matching rule, so sitting at the bottom it overrode everything else and made every one of the roughly 120 seeded accounts root. I removed it with <code>visudo</code> and checked three ways: the grep came back empty, <code>visudo -c</code> parsed clean, and a decoy account was refused passwordless sudo.</li>
+          <li><strong>A planted SSH key.</strong> One decoy user's <code>authorized_keys</code> held a key commented <code>red_team@kali</code>. With the sudoers line above, that was a two step path to root. Removed.</li>
+          <li><strong>Old accounts.</strong> The legacy <code>old.*</code> accounts still had login shells. I locked them and set their shells to <code>nologin</code>, and left the scoring and team accounts alone.</li>
+          <li><strong>SUID binaries.</strong> <code>find</code>, <code>mount.nfs</code> and <code>polkit-agent-helper-1</code> had the SUID bit set outside the stock Ubuntu set. <code>find</code> with SUID is a known route to root. I stripped the bit from all three.</li>
+          <li><strong>OpenPLC accounts.</strong> I removed a spare <code>backup</code> login from the OpenPLC user table so one strong admin account remained. The interface also stores passwords in plain text, which I documented as a vendor weakness since it could not be fixed in place.</li>
+          <li><strong>Updates and SSH.</strong> Applied the 31 pending security updates and set <code>PermitRootLogin no</code>.</li>
         </ul>
+        <p>
+          On competition day I also commented out the <code>ubuntu</code> <code>NOPASSWD:ALL</code>
+          rule in <code>/etc/sudoers.d/90-cloud-init-users</code>, through <code>visudo -f</code> so
+          a typo could not lock everyone out.
+        </p>
         <img src="photos/sudoers-cloud-init.png" alt="visudo editing 90-cloud-init-users with the ubuntu NOPASSWD rule commented out" />
         <p class="fig-cap">The cloud-init sudoers rule, commented out through <code>visudo -f</code>.</p>
+
+        <h4>A key that put itself back</h4>
+        <p>
+          The best find on the host was in <code>/root/.bashrc</code>. A block near the end
+          checked whether a specific SSH public key was in root's <code>authorized_keys</code>
+          and appended it if not, every time a root shell opened. The same key was already in
+          the <code>blueteam</code> account's <code>authorized_keys</code>. So one private key
+          logged in as both accounts, and deleting the key from root would have lasted until the
+          next <code>sudo -i</code>.
+        </p>
+        <p>
+          File timestamps showed where it came from. The <code>.bashrc</code> and the
+          <code>blueteam</code> key file both carried the image build date, the same stamp as
+          other build artifacts on the box, so this was seeded into the image and not a live
+          intrusion. I removed the key from both files and restored root's
+          <code>.bashrc</code> from <code>/etc/skel</code>, after a first attempt with
+          <code>sed</code> left a dangling <code>fi</code> that <code>bash -n</code> caught. Then
+          I kept a one line check that should always return zero.
+        </p>
+<pre><code>sudo grep -c '&lt;key fingerprint&gt;' /root/.bashrc /root/.ssh/authorized_keys ~/.ssh/authorized_keys</code></pre>
 
         <h4>False positives</h4>
         <p>
@@ -302,8 +331,8 @@ sudo journalctl -u modbus.service -f</code></pre>
           <thead><tr><th>Where</th><th>What I found</th></tr></thead>
           <tbody>
             <tr><td><code>/etc/pam.d/common-auth</code>, line 23</td><td>An added <code>auth required pam_permit.so</code>. That module always succeeds, so with it in the auth stack any password works for any account.</td></tr>
-            <tr><td><code>/root/.ssh/id_ed25519</code></td><td>A newly generated root private key, the kind of thing staged for moving to other hosts.</td></tr>
             <tr><td><code>/home/blueteam/.ssh/authorized_keys</code></td><td>Recently modified, so I audited it key by key.</td></tr>
+            <tr><td><code>/root/.ssh/id_ed25519</code></td><td>Flagged by the sweep and checked. It is a competition managed key, so I left it alone.</td></tr>
             <tr><td><code>auditd</code></td><td>Not running, so there was no kernel level record of the file changes.</td></tr>
           </tbody>
         </table>
@@ -343,6 +372,7 @@ ClientAliveCountMax 2</code></pre>
 
         <h3>Takeaways</h3>
         <ul>
+          <li><strong>Deleting the artifact is not the fix.</strong> The planted key came back from <code>.bashrc</code> on every root shell. Finding what puts something there matters more than removing it.</li>
           <li><strong>Read the vendor code.</strong> The worst problem on the box was four lines in a login handler. No scanner flagged it. I found it by grepping for <code>os.popen</code>.</li>
           <li><strong>Prove a false positive.</strong> Acting on either of the two flags I cleared would have cost something. One permission check and one <code>cat</code> settled both.</li>
           <li><strong>Use the tools that check your work.</strong> <code>visudo</code>, <code>sshd -t</code> and <code>py_compile</code> each catch the mistake that would otherwise take the box down.</li>
